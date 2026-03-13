@@ -3,14 +3,18 @@
 #include <sstream>
 #include <vector>
 #include <string>
+#include <cmath>
+#include <random>
+#include <iomanip>
+#include <filesystem>
 
 constexpr double electron_mass = 9.10938356e-31; // kg
 constexpr double elementary_charge = 1.602176634e-19; // C
-constexpr int mu = 1e6; // frequency_collision (Hz)
+constexpr double mu = 1e12; // frequency_collision (Hz)
 constexpr double tt = 1; //total time (s)
 double vx = 0.0, vy = 0.0; //initial velocity
 double eps; //energy in eV
-
+constexpr double N_GAS = 3.22e22;      // m^-3 (1 Torr, 300 K)
 
 // Structure to store a single collision process
 struct Process {
@@ -124,7 +128,65 @@ double interpolate( const Process& p, double eps){
     
     return 0.0;
 }
+// ── Table builder ─────────────────────────────────────────────────────────────
+void build_table(const std::vector<Process>& processes,
+                 double e_min, double e_max, int n_points,
+                 const std::string& output_path) {
 
+    std::ofstream f(output_path);
+
+    // Header
+    f << "# energy(eV)";
+    for (const auto& p : processes)
+        f << "\tsigma_" << p.name;
+    for (const auto& p : processes)
+        f << "\tP_" << p.name;
+    for (int j = 0; j < (int)processes.size(); j++)
+        f << "\tCDF_" << j;
+    f << "\n";
+
+    for (int i = 0; i < n_points; i++) {
+
+        // Log grid
+        double eps = e_min * std::pow(e_max / e_min, i / (n_points - 1.0));
+
+        // Electron speed at this energy
+        double v = std::sqrt(2.0 * eps * elementary_charge / electron_mass);
+
+        // Cross sections and probabilities
+        std::vector<double> sigma(processes.size());
+        std::vector<double> P(processes.size());
+        for (int j = 0; j < (int)processes.size(); j++) {
+            sigma[j] = interpolate(processes[j], eps);
+            P[j]     = N_GAS * sigma[j] * v / mu;
+        }
+
+        // CDF
+        std::vector<double> cdf(processes.size());
+        double cumulative = 0.0;
+        for (int j = 0; j < (int)processes.size(); j++) {
+            cumulative += P[j];
+            cdf[j] = cumulative;
+        }
+        // Last entry should not exceed 1.0 (null collision fills the rest)
+        if (cdf.back() > 1.0) {
+            std::cerr << "WARNING: total probability > 1 at eps = " << eps
+                      << " eV. Consider increasing MU.\n";
+        }
+
+        // Write to file
+        f << std::scientific << std::setprecision(6) << eps;
+        for (int j = 0; j < (int)processes.size(); j++)
+            f << "\t" << sigma[j];
+        for (int j = 0; j < (int)processes.size(); j++)
+            f << "\t" << P[j];
+        for (int j = 0; j < (int)processes.size(); j++)
+            f << "\t" << cdf[j];
+        f << "\n";
+    }
+
+    std::cout << "Table written to " << output_path << "\n";
+}
 int main() {
     auto processes = read_lxcat("CO2_LXCat.txt");
 
@@ -138,9 +200,17 @@ int main() {
                   << "---\n";
     }
 
-    // for (int step = 0; step < N_STEPS; step++) {
-    // // 1. generate r, compute dt
-    // // 2. update vz with acceleration, compute eps
-    // // 3. print eps (for now)
+    // Only build the table if it doesn't exist yet
+        std::string table_path = "/mnt/c/Users/rafae/OneDrive/Desktop/MEFT/1st Year/AdvncPhysics/Physics/lookup_table.txt";
+        std::cout << "Looking for table at: " << table_path << "\n";
+        std::cout << "Exists: " << std::filesystem::exists(table_path) << "\n";
+        std::cout << "Current directory: " << std::filesystem::current_path() << "\n";
+        
+        if (!std::filesystem::exists(table_path)) {
+            std::cout << "Lookup table not found. Building...\n";
+            build_table(processes, 1e-3, 100.0, 10000, table_path);
+        } else {
+        std::cout << "Lookup table found. Skipping build.\n";
+        }
 }
 //}
