@@ -10,11 +10,16 @@
 
 constexpr double electron_mass = 9.10938356e-31; // kg
 constexpr double elementary_charge = 1.602176634e-19; // C
-constexpr double mu = 1e12; // frequency_collision (Hz)
+const double nu = 5e10; // frequency_collision (Hz)
 constexpr double tt = 1; //total time (s)
-double vx = 0.0, vy = 0.0; //initial velocity
+constexpr double KB   = 1.381e-23;  // Boltzmann constant (J/K)
+constexpr double P    = 133.0;      // pressure (Pa) = 1 Torr
+constexpr double T    = 300.0;      // gas temperature (K)
+const double N_GAS    = P / (KB * T); // number density (m^-3)
+
+int N_Steps = 1000000; // 1 milhão de steps
+
 double eps; //energy in eV
-constexpr double N_GAS = 3.22e22;      // m^-3 (1 Torr, 300 K)
 
 // Structure to store a single collision process
 struct Process {
@@ -131,10 +136,28 @@ double interpolate( const Process& p, double eps){
 // ── Table builder ─────────────────────────────────────────────────────────────
 void build_table(const std::vector<Process>& processes,
                  double e_min, double e_max, int n_points,
-                 const std::string& output_path) {
+                 const std::string& output_path, double nu) {
+
+    // Verify nu is large enough before building
+    std::cout << "Verifying the collision frequency...\n";
+    int n_check = 1000000;
+    for (int i = 0; i < n_check; i++) {
+        double eps = e_min + (e_max - e_min) * i / (n_check - 1.0);
+        if (eps <= 0.0) continue;
+        double v = std::sqrt(2.0 * eps * elementary_charge / electron_mass);
+        double nu_total = 0.0;
+        for (const auto& p : processes)
+            nu_total += N_GAS * interpolate(p, eps) * v;
+        if (nu_total > nu) {
+            std::cerr << "ERROR: nu too small at eps = " << eps
+                      << " eV (nu_total = " << nu_total
+                      << " > nu = " << nu << "). Aborting table build.\n";
+            return;
+        }
+    }
+    std::cout << "nu verified. Building table...\n";
 
     std::ofstream f(output_path);
-
     // Header
     f << "# energy(eV)";
     for (const auto& p : processes)
@@ -146,21 +169,17 @@ void build_table(const std::vector<Process>& processes,
     f << "\n";
 
     for (int i = 0; i < n_points; i++) {
-
         // Log grid
         double eps = e_min * std::pow(e_max / e_min, i / (n_points - 1.0));
-
         // Electron speed at this energy
         double v = std::sqrt(2.0 * eps * elementary_charge / electron_mass);
-
         // Cross sections and probabilities
         std::vector<double> sigma(processes.size());
         std::vector<double> P(processes.size());
         for (int j = 0; j < (int)processes.size(); j++) {
             sigma[j] = interpolate(processes[j], eps);
-            P[j]     = N_GAS * sigma[j] * v / mu;
+            P[j]     = N_GAS * sigma[j] * v / nu;
         }
-
         // CDF
         std::vector<double> cdf(processes.size());
         double cumulative = 0.0;
@@ -168,12 +187,6 @@ void build_table(const std::vector<Process>& processes,
             cumulative += P[j];
             cdf[j] = cumulative;
         }
-        // Last entry should not exceed 1.0 (null collision fills the rest)
-        if (cdf.back() > 1.0) {
-            std::cerr << "WARNING: total probability > 1 at eps = " << eps
-                      << " eV. Consider increasing MU.\n";
-        }
-
         // Write to file
         f << std::scientific << std::setprecision(6) << eps;
         for (int j = 0; j < (int)processes.size(); j++)
@@ -184,21 +197,149 @@ void build_table(const std::vector<Process>& processes,
             f << "\t" << cdf[j];
         f << "\n";
     }
-
     std::cout << "Table written to " << output_path << "\n";
 }
-int main() {
-    auto processes = read_lxcat("CO2_LXCat.txt");
 
-    std::cout << "Total processes found: " << processes.size() << "\n\n";
+double compute_nu_min(const std::vector<Process>& processes) {
 
+    double nu_max = 0.0;
+
+    // Instead of a grid, use the actual energy points from all processes
     for (const auto& p : processes) {
-        std::cout << "Type:      " << p.type      << "\n"
-                  << "Name:      " << p.name      << "\n"
-                  << "Threshold: " << p.threshold << " eV\n"
-                  << "Points:    " << p.energy.size() << "\n"
-                  << "---\n";
+        for (double eps : p.energy) {
+            if (eps <= 0.0) continue;
+
+            double v = std::sqrt(2.0 * eps * elementary_charge / electron_mass);
+
+            // Sum contributions from ALL processes at this energy
+            double nu_total = 0.0;
+            for (const auto& p2 : processes)
+                nu_total += N_GAS * interpolate(p2, eps) * v;
+
+            nu_max = std::max(nu_max, nu_total);
+        }
     }
+
+    return nu_max;
+}
+
+// ── Table loader ─────────────────────────────────────────────────────────────
+// Reads the lookup table into memory for use in the simulation    
+     struct LookUpTable {
+        std::vector<double> energy; //energy grid (eV)
+        std::vector<std::vector<double>> sigma; //sigma[j][i] = cross section for process j at energy i
+        std::vector<std::vector<double>> cdf; //cdf[j][i] = cumulative probability for process j at energy i
+        int n_processes;
+        int n_points;
+    };
+    
+    LookUpTable load_table(const std::string& path, int n_processes) {
+        LookUpTable table;
+        table.n_processes = n_processes;
+        std::ifstream f(path);
+        std::string line;
+
+        // Skip header
+        std::getline(f, line);
+
+        //Initialise the inner vectors
+        table.sigma.resize(n_processes);
+        table.cdf.resize(n_processes);
+
+
+        while (std::getline(f,line)) {
+            std::istringstream ss(line);
+            double val;
+
+            //First column = energy
+            ss >> val;
+            table.energy.push_back(val);
+
+            //Read n_processes sigma values
+            for (int j = 0; j < n_processes; j++) {
+                ss >> val;
+                table.sigma[j].push_back(val);
+            }
+
+            //Read n_processes Probability values (not used in this example, but could be stored if needed)
+            for (int j = 0; j < n_processes; j++) {
+                ss >> val; // skip probability
+            }
+
+            //Read n_processes CDF values
+            for (int j = 0; j < n_processes; j++) {
+                ss >> val;
+                table.cdf[j].push_back(val);
+            }
+        }
+        
+        table.n_points = table.energy.size();
+        return table;
+    }
+//Elastic collision - small energy loss, random scattering angle
+void collision_elastic(double& vx, double&vy, double mass_ratio, std::mt19937& rng) {
+    //Compute the energy of the electron before the collision
+    double eps = 0.5 * electron_mass * (vx*vx + vy*vy);
+    
+    //Apply small energy loss due to the mass ratio me << mi, post collision 
+    double Eps = eps * (1 - 2 * mass_ratio);
+
+    //Computing new velocity magnitude after the collision
+    double V = sqrt(2 * Eps / electron_mass);
+
+    //Sample a random scattering angle uniformly from 0 to 2pi
+    std::uniform_real_distribution<double> angle(0.0, 2.0 * M_PI);
+    double theta = angle(rng);
+
+    vx = V * cos(theta);
+    vy = V * sin(theta);
+}
+
+//Inelastic collision - fixed energ loss, random scattering
+void collision_inelastic(double& vx, double& vy, double threshold, std::mt19937& rng) {
+    //Compute the current energy
+    double eps = 0.5 * electron_mass * (vx*vx + vy*vy);
+    
+    //Apply energy loss: eps' = eps - threshold
+    double Eps = eps - threshold * elementary_charge; //convert threshold from eV to J
+
+    //Energy cannot be negative
+    if (Eps < 0){
+        Eps = 0;
+    return;    
+    }
+    
+        //Computing new velocity magnitude after the collision
+    double V = sqrt(2 * Eps / electron_mass);
+
+    //Sample a random scattering angle uniformly from 0 to 2pi
+    std::uniform_real_distribution<double> angle(0.0, 2.0 * M_PI);
+    double theta = angle(rng);
+
+    vx = V * cos(theta);
+    vy = V * sin(theta);
+}
+
+
+int main() {
+    //Initial conditions
+    int N_Steps = 100000; //number of steps in the simulation
+    double vx = 0.0, vy = 0.0; //initial velocity
+    double EN = 100.0; //Reduced Field in Towsend(Td)
+    double E_Field = EN * N_GAS * 1e-21; // V/m
+    double ax = (elementary_charge / electron_mass) * E_Field  ; //acceleration in x direction (m/s^2)
+    
+    // Random number generator
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+
+    //Read the collision processes from the LXCat file
+    auto processes = read_lxcat("CO2_LXCat.txt");
+    
+    // const double nu_min = compute_nu_min(processes);
+    // std::cout << "Minimum nu required: " << nu_min << " Hz\n";
+
+    // const double nu = nu_min * 1.1; // 10% margin (frequency of collisions, Hz)
 
     // Only build the table if it doesn't exist yet
         std::string table_path = "/mnt/c/Users/rafae/OneDrive/Desktop/MEFT/1st Year/AdvncPhysics/Physics/lookup_table.txt";
@@ -208,9 +349,119 @@ int main() {
         
         if (!std::filesystem::exists(table_path)) {
             std::cout << "Lookup table not found. Building...\n";
-            build_table(processes, 1e-3, 100.0, 10000, table_path);
+            build_table(processes, 1e-3, 100.0, 10000, table_path, nu);
         } else {
         std::cout << "Lookup table found. Skipping build.\n";
         }
+
+    //Load the lookup table into memory for use in the simulation
+    auto table = load_table(table_path, processes.size());
+    
+    // // Debug CDF at 0.5 eV
+    // double eps_debug = 0.5;
+    // int lo = 0, hi = table.n_points - 1;
+    // while (hi - lo > 1) {
+    //     int mid = (lo + hi) / 2;
+    //     if (table.energy[mid] < eps_debug) lo = mid;
+    //     else hi = mid;
+    // }
+    // std::cout << "\nCDF at 0.5 eV:\n";
+    // for (int j = 0; j < table.n_processes; j++)
+    //     std::cout << "  process " << j << " (" << processes[j].name 
+    //             << "): " << table.cdf[j][lo] << "\n";
+
+
+    // Debug: print the loaded processes and some table info
+    
+    // std::cout << "Total processes found: " << processes.size() << "\n\n";
+
+    // for (const auto& p : processes) {
+    //     std::cout << "Type:      " << p.type      << "\n"
+    //               << "Name:      " << p.name      << "\n"
+    //               << "Threshold: " << p.threshold << " eV\n"
+    //               << "Points:    " << p.energy.size() << "\n"
+    //               << "---\n";
+    // }
+
+    // // Sanity check
+    // std::cout << "Table loaded: " << table.n_points    << " points, "
+    //                           << table.n_processes  << " processes\n";
+    // std::cout << "First energy: " << table.energy.front() << " eV\n";
+    // std::cout << "Last energy:  " << table.energy.back()  << " eV\n";
+
+
+    std::vector<int> collision_count(processes.size(), 0);
+    int null_count = 0;
+
+    // Simulation loop
+    for (int step = 0; step < N_Steps; step++) {
+        // 1. Sample free flight time
+        double dt = -std::log(uni(rng)) / nu;
+
+        // 2. Update velocity and compute energy
+        vx += ax * dt;
+        double eps = 0.5 * electron_mass * (vx*vx + vy*vy) / elementary_charge;
+
+        //std::cout << "Step " << step << " | eps = " << eps << " eV | dt = " << dt << "\n"; //Debug
+        
+        // 3. Clamp energy to table range
+        if (eps < table.energy.front()) eps = table.energy.front();
+        if (eps > table.energy.back())  eps = table.energy.back();
+
+        // 4. Binary search for index in energy grid
+        int lo = 0, hi = table.n_points - 1;
+        while (hi - lo > 1) {
+            int mid = (lo + hi) / 2;
+            if (table.energy[mid] < eps) lo = mid;
+            else                         hi = mid;
+        }
+        int idx = lo;
+
+        // 5. Sample collision type
+        double r = uni(rng);
+        int collision = -1; // null collision
+        for (int j = 0; j < table.n_processes; j++) {
+            if (r < table.cdf[j][idx]) {
+                collision = j;
+                break;
+            }
+        }
+
+        // 6. Apply collision
+        if (collision == -1) {
+            // null collision — do nothing
+
+        } else if (processes[collision].type == "EFFECTIVE") {
+            // elastic — mass ratio m_e / M_CO2
+            constexpr double M_CO2 = 44.01 * 1.6605e-27; // kg
+            collision_elastic(vx, vy, electron_mass / M_CO2, rng);
+
+        } else if (processes[collision].type == "IONIZATION") {
+            // ionization — energy shared equally
+            double eps = 0.5 * electron_mass * (vx*vx + vy*vy);
+            double threshold_J = processes[collision].threshold * elementary_charge;
+            double eps_after = (eps - threshold_J) / 2.0;
+            if (eps_after < 0) eps_after = 0;
+            double V = std::sqrt(2.0 * eps_after / electron_mass);
+            std::uniform_real_distribution<double> angle(0.0, 2.0 * M_PI);
+            double theta = angle(rng);
+            vx = V * std::cos(theta);
+            vy = V * std::sin(theta);
+
+        } else {
+            // excitation — inelastic with threshold energy loss
+            collision_inelastic(vx, vy, processes[collision].threshold, rng);
+        }
+    // Temporary debug — print every 100 steps
+        // if (step % 10000 == 0) {
+        //     std::cout << "Step " << step 
+        //             << " | eps = " << eps 
+        //             << " eV | collision = " << collision << "\n";
+        // }
+        if (collision == -1) null_count++;
+        else collision_count[collision]++;
+    }
+    std::cout << "Null: " << null_count << "\n";
+    for (int j = 0; j < (int)processes.size(); j++)
+        std::cout << "Process " << j << " (" << processes[j].name << "): " << collision_count[j] << "\n"; 
 }
-//}
