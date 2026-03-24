@@ -229,6 +229,7 @@ double compute_nu_min(const std::vector<Process>& processes) {
         std::vector<double> energy; //energy grid (eV)
         std::vector<std::vector<double>> sigma; //sigma[j][i] = cross section for process j at energy i
         std::vector<std::vector<double>> cdf; //cdf[j][i] = cumulative probability for process j at energy i
+        std::vector<double> nu_local; // nu_local[i] = max nu_total for eps >= energy[i]
         int n_processes;
         int n_points;
     };
@@ -323,7 +324,7 @@ void collision_inelastic(double& vx, double& vy, double threshold, std::mt19937&
 
 int main() {
     //Initial conditions
-    int N_Steps = 100000; //number of steps in the simulation
+    int N_Steps = 1000000; //number of steps in the simulation
     double vx = 0.0, vy = 0.0; //initial velocity
     double EN = 100.0; //Reduced Field in Towsend(Td)
     double E_Field = EN * N_GAS * 1e-21; // V/m
@@ -396,7 +397,12 @@ int main() {
     // Simulation loop
     for (int step = 0; step < N_Steps; step++) {
         // 1. Sample free flight time
-        double dt = -std::log(uni(rng)) / nu;
+        double r;
+        do {
+            r = uni(rng);
+        } while (r == 0.0 || r == 1.0);
+
+        double dt = -std::log(r) / nu;
 
         // 2. Update velocity and compute energy
         vx += ax * dt;
@@ -418,7 +424,7 @@ int main() {
         int idx = lo;
 
         // 5. Sample collision type
-        double r = uni(rng);
+        r = uni(rng);
         int collision = -1; // null collision
         for (int j = 0; j < table.n_processes; j++) {
             if (r < table.cdf[j][idx]) {
