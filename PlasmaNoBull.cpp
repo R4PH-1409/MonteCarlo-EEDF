@@ -7,6 +7,8 @@
 #include <random>
 #include <iomanip>
 #include <filesystem>
+#include <chrono>
+
 
 constexpr double electron_mass = 9.10938356e-31; // kg
 constexpr double elementary_charge = 1.602176634e-19; // C
@@ -334,6 +336,9 @@ int main() {
     std::mt19937 rng(42);
     std::uniform_real_distribution<double> uni(0.0, 1.0);
 
+    // Start clock
+    auto start = std::chrono::high_resolution_clock::now();
+
     //Read the collision processes from the LXCat file
     auto processes = read_lxcat("CO2_LXCat.txt");
     
@@ -400,7 +405,12 @@ int main() {
     double eps_max_hist = 35.0; //eV
     double d_eps = eps_max_hist / n_bins; 
     std::vector<double> hist(n_bins, 0.0);
-
+    
+    //Swarm Parameters
+    double sum_vx   = 0.0;  // for drift velocity
+    double sum_eps  = 0.0;  // for mean energy
+    double total_time = 0.0;
+    int n_ion = 0;
 
     // Simulation loop
     for (int step = 0; step < N_Steps; step++) {
@@ -416,22 +426,31 @@ int main() {
         vx += ax * dt;
         double eps = 0.5 * electron_mass * (vx*vx + vy*vy) / elementary_charge;
 
+        sum_vx    += vx;
+        sum_eps   += eps;
+        total_time += dt;
+        
         //std::cout << "Step " << step << " | eps = " << eps << " eV | dt = " << dt << "\n"; //Debug
         
         // 3. Clamp energy to table range
         if (eps < table.energy.front()) eps = table.energy.front();
         if (eps > table.energy.back())  eps = table.energy.back();
 
-        // 4. Binary search for index in energy grid
-        int lo = 0, hi = table.n_points - 1;
-        while (hi - lo > 1) {
-            int mid = (lo + hi) / 2;
-            if (table.energy[mid] < eps) lo = mid;
-            else                         hi = mid;
-        }
-        int idx = lo;
+        // 4. Direct log-indexing 
+        int idx = (int)(std::log(eps / table.energy.front()) / std::log(table.energy.back() / table.energy.front())* (table.n_points - 1));
+        idx = std::max(0, std::min(idx, table.n_points - 1));
 
-        // 5. Sample collision type
+        // // 5. Quick null collision check
+        // double real_prob = table.cdf[table.n_processes - 1][idx];
+        // if (r > real_prob) {
+        //     null_count++;
+        //     // EEDF filling for null collision too
+        //     if (eps >= 0 && eps < eps_max_hist)
+        //         hist[(int)(eps / d_eps)]++;
+        //     continue;
+        // }
+        
+        // 6. Sample collision type
         r = uni(rng);
         int collision = -1; // null collision
         for (int j = 0; j < table.n_processes; j++) {
@@ -441,7 +460,7 @@ int main() {
             }
         }
 
-        // 6. Apply collision
+        // 7. Apply collision
         if (collision == -1) {
             // null collision — do nothing
 
@@ -475,6 +494,8 @@ int main() {
         if (collision == -1) null_count++;
         else collision_count[collision]++;
 
+        if (collision == 14) n_ion++; // ionisation
+
         //EEDF filling
         if (eps < eps_max_hist && eps >= 0){
             int bin = int(eps / d_eps);
@@ -501,5 +522,24 @@ int main() {
         eedf_file << eps_mid << "\t" << f << "\n";
     }
     std::cout << "EEDF written to eedf.txt\n";
+
+    // Swarm parameters output
+    double vd       = sum_vx / N_Steps;
+    double mean_eps = sum_eps / N_Steps;
+    double alpha_N  = (vd > 0) ? n_ion / (total_time * vd * N_GAS) : 0.0;
+
+    std::cout << "\n── Swarm Parameters ──────────────────\n";
+    std::cout << "Drift velocity:      " << vd       << " m/s\n";
+    std::cout << "Mean energy:         " << mean_eps << " eV\n";
+    std::cout << "Ionisation coeff:    " << alpha_N  << " m^2\n";
+    std::cout << "Total time:          " << total_time << " s\n";
+
+
+    // Stop clock
+    auto end = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double> elapsed = end - start;
+    std::cout << "Simulation time: " << elapsed.count() << " s\n";
+
+    return 0;
     
 }
