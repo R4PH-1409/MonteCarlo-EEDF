@@ -117,6 +117,23 @@ std::vector<Process> read_lxcat(const std::string& path) {
     return processes;
 }
 
+// Extract base name: "CO2_LXCat.txt" → "CO2"
+std::string get_gas_name(const std::string& lxcat_path) {
+    // Get filename without directory
+    size_t slash = lxcat_path.find_last_of("/\\");
+    std::string filename = (slash == std::string::npos) ? 
+                            lxcat_path : lxcat_path.substr(slash + 1);
+    
+    // Remove "_LXCat.txt" suffix
+    size_t pos = filename.find("_LXCat");
+    if (pos != std::string::npos)
+        return filename.substr(0, pos);
+    
+    // Fallback: remove just the extension
+    pos = filename.find_last_of('.');
+    return (pos != std::string::npos) ? filename.substr(0, pos) : filename;
+}
+
 //Returns the cross/section (m2) for a given energy (eV)
 //by linear interolation of the data table
 double interpolate( const Process& p, double eps){
@@ -279,59 +296,107 @@ double compute_nu_min(const std::vector<Process>& processes) {
         table.n_points = table.energy.size();
         return table;
     }
-//Elastic collision - small energy loss, random scattering angle
-void collision_elastic(double& vx, double&vy, double mass_ratio, std::mt19937& rng) {
-    //Compute the energy of the electron before the collision
-    double eps = 0.5 * electron_mass * (vx*vx + vy*vy);
-    
-    //Apply small energy loss due to the mass ratio me << mi, post collision 
-    double Eps = eps * (1 - 2 * mass_ratio);
+//Elastic collision
+void collision_elastic(double& vx, double& vy, double& vz,
+                       double mass_ratio, std::mt19937& rng) {
 
-    //Computing new velocity magnitude after the collision
-    double V = sqrt(2 * Eps / electron_mass);
+    double v2  = vx*vx + vy*vy + vz*vz;
+    double v   = std::sqrt(v2);
 
-    //Sample a random scattering angle uniformly from 0 to 2pi
-    std::uniform_real_distribution<double> angle(0.0, 2.0 * M_PI);
-    double theta = angle(rng);
+    // Scattering angles
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    double cos_chi = 1.0 - 2.0 * uni(rng);   // isotropic scattering
+    double sin_chi = std::sqrt(1.0 - cos_chi*cos_chi);
+    double eta     = 2.0 * M_PI * uni(rng);   // azimuthal angle
 
-    vx = V * cos(theta);
-    vy = V * sin(theta);
+    // Energy loss (elastic)
+    double v_new = std::sqrt(v2 * (1.0 - 2.0 * mass_ratio * (1.0 - cos_chi)));
+
+    // Polar angles of velocity before collision
+    double cos_theta = vz / v;
+    double sin_theta = std::sqrt(vx*vx + vy*vy) / v;
+    double cos_phi   = (sin_theta > 1e-10) ? vx / (v * sin_theta) : 1.0;
+    double sin_phi   = (sin_theta > 1e-10) ? vy / (v * sin_theta) : 0.0;
+
+    // Euler rotation (equation 14 of LoKI-MC paper)
+    vx = v_new * (-sin_chi * std::sin(eta) * sin_phi
+                 + sin_chi * std::cos(eta) * cos_theta * cos_phi
+                 + cos_chi * sin_theta * cos_phi);
+
+    vy = v_new * ( sin_chi * std::sin(eta) * cos_phi
+                 + sin_chi * std::cos(eta) * cos_theta * sin_phi
+                 + cos_chi * sin_theta * sin_phi);
+
+    vz = v_new * (-sin_chi * std::cos(eta) * sin_theta
+                 + cos_chi * cos_theta);
 }
 
-//Inelastic collision - fixed energ loss, random scattering
-void collision_inelastic(double& vx, double& vy, double threshold, std::mt19937& rng) {
-    //Compute the current energy
-    double eps = 0.5 * electron_mass * (vx*vx + vy*vy);
-    
-    //Apply energy loss: eps' = eps - threshold
-    double Eps = eps - threshold * elementary_charge; //convert threshold from eV to J
+//Inelastic collision - fixed energ loss
+void collision_inelastic(double& vx, double& vy, double& vz,
+                         double threshold, std::mt19937& rng) {
 
-    //Energy cannot be negative
-    if (Eps < 0){
-        Eps = 0;
-    return;    
+    double v2  = vx*vx + vy*vy + vz*vz;
+    double v   = std::sqrt(v2);
+    double eps = 0.5 * electron_mass * v2;
+
+    double eps_after = eps - threshold * elementary_charge;
+    if (eps_after < 0) { eps_after = 0; }
+
+    double v_new = std::sqrt(2.0 * eps_after / electron_mass);
+
+    // Scattering angles
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    double cos_chi = 1.0 - 2.0 * uni(rng);
+    double sin_chi = std::sqrt(1.0 - cos_chi*cos_chi);
+    double eta     = 2.0 * M_PI * uni(rng);
+
+    // Polar angles of velocity before collision
+    double cos_theta = vz / v;
+    double sin_theta = std::sqrt(vx*vx + vy*vy) / v;
+    double cos_phi   = (sin_theta > 1e-10) ? vx / (v * sin_theta) : 1.0;
+    double sin_phi   = (sin_theta > 1e-10) ? vy / (v * sin_theta) : 0.0;
+
+    // Euler rotation
+    vx = v_new * (-sin_chi * std::sin(eta) * sin_phi
+                 + sin_chi * std::cos(eta) * cos_theta * cos_phi
+                 + cos_chi * sin_theta * cos_phi);
+
+    vy = v_new * ( sin_chi * std::sin(eta) * cos_phi
+                 + sin_chi * std::cos(eta) * cos_theta * sin_phi
+                 + cos_chi * sin_theta * sin_phi);
+
+    vz = v_new * (-sin_chi * std::cos(eta) * sin_theta
+                 + cos_chi * cos_theta);
+}
+
+
+int main(int argc, char* argv[]) {
+
+    // Default values
+    std::string lxcat_file = "";
+    double EN = 100.0;
+
+    // Read arguments
+    if (argc > 1) lxcat_file = argv[1];
+    if (argc > 2) EN = std::atof(argv[2]);
+
+    // Check if gas file was provided
+    if (lxcat_file.empty()) {
+        std::cerr << "ERROR: No LXCat file provided.\n";
+        std::cerr << "Usage: ./sim <LXCat_file> <E/N in Td>\n";
+        std::cerr << "Example: ./sim CO2_LXCat.txt 100\n";
+        return 1;
     }
-    
-        //Computing new velocity magnitude after the collision
-    double V = sqrt(2 * Eps / electron_mass);
 
-    //Sample a random scattering angle uniformly from 0 to 2pi
-    std::uniform_real_distribution<double> angle(0.0, 2.0 * M_PI);
-    double theta = angle(rng);
+    std::cout << "Gas file: " << lxcat_file << "\n";
+    std::cout << "E/N:      " << EN         << " Td\n";
 
-    vx = V * cos(theta);
-    vy = V * sin(theta);
-}
+    // Initial conditions
+    int N_Steps  = 1e9;
+    double vx    = 0.0, vy = 0.0, vz = 0.0;
+    double E_Field = EN * N_GAS * 1e-21;
+    double az    = -(elementary_charge / electron_mass) * E_Field;
 
-
-int main() {
-    //Initial conditions
-    int N_Steps = 1e9; //number of steps in the simulation
-    double vx = 0.0, vy = 0.0; //initial velocity
-    double EN = 100.0; //Reduced Field in Towsend(Td)
-    double E_Field = EN * N_GAS * 1e-21; // V/m
-    double ax = (elementary_charge / electron_mass) * E_Field  ; //acceleration in x direction (m/s^2)
-    
     // Random number generator
     std::mt19937 rng(42);
     std::uniform_real_distribution<double> uni(0.0, 1.0);
@@ -339,28 +404,25 @@ int main() {
     // Start clock
     auto start = std::chrono::high_resolution_clock::now();
 
-    //Read the collision processes from the LXCat file
-    auto processes = read_lxcat("CO2_LXCat.txt");
-    
-    // const double nu_min = compute_nu_min(processes);
-    // std::cout << "Minimum nu required: " << nu_min << " Hz\n";
+    // Read collision processes
+    auto processes = read_lxcat(lxcat_file);
 
-    // const double nu = nu_min * 1.1; // 10% margin (frequency of collisions, Hz)
+    // Derive table path from gas name
+    std::string gas_name   = get_gas_name(lxcat_file);
+    std::string table_path = gas_name + "_lookup_table.txt";
 
-    // Only build the table if it doesn't exist yet
-        std::string table_path = "/mnt/c/Users/rafae/OneDrive/Desktop/MEFT/1st Year/AdvncPhysics/Physics/lookup_table.txt";
-        std::cout << "Looking for table at: " << table_path << "\n";
-        std::cout << "Exists: " << std::filesystem::exists(table_path) << "\n";
-        std::cout << "Current directory: " << std::filesystem::current_path() << "\n";
-        
-        if (!std::filesystem::exists(table_path)) {
-            std::cout << "Lookup table not found. Building...\n";
-            build_table(processes, 1e-3, 100.0, 10000, table_path, nu);
-        } else {
+    std::cout << "Gas:        " << gas_name   << "\n";
+    std::cout << "Table path: " << table_path << "\n";
+    std::cout << "Exists:     " << std::filesystem::exists(table_path) << "\n";
+
+    if (!std::filesystem::exists(table_path)) {
+        std::cout << "Lookup table not found. Building...\n";
+        build_table(processes, 1e-3, 100.0, 10000, table_path, nu);
+    } else {
         std::cout << "Lookup table found. Skipping build.\n";
-        }
+    }
 
-    //Load the lookup table into memory for use in the simulation
+    // Load the lookup table into memory
     auto table = load_table(table_path, processes.size());
     
     // // Debug CDF at 0.5 eV
@@ -407,7 +469,7 @@ int main() {
     std::vector<double> hist(n_bins, 0.0);
     
     //Swarm Parameters
-    double sum_vx   = 0.0;  // for drift velocity
+    double sum_vz   = 0.0;  // for drift velocity
     double sum_eps  = 0.0;  // for mean energy
     double total_time = 0.0;
     int n_ion = 0;
@@ -423,10 +485,10 @@ int main() {
         double dt = -std::log(r) / nu;
 
         // 2. Update velocity and compute energy
-        vx += ax * dt;
-        double eps = 0.5 * electron_mass * (vx*vx + vy*vy) / elementary_charge;
+        vz += az * dt;
+        double eps = 0.5 * electron_mass * (vx*vx + vy*vy + vz*vz) / elementary_charge;
 
-        sum_vx    += vx;
+        sum_vz    += vz;
         sum_eps   += eps;
         total_time += dt;
         
@@ -467,11 +529,11 @@ int main() {
         } else if (processes[collision].type == "EFFECTIVE") {
             // elastic — mass ratio m_e / M_CO2
             constexpr double M_CO2 = 44.01 * 1.6605e-27; // kg
-            collision_elastic(vx, vy, electron_mass / M_CO2, rng);
+            collision_elastic(vx, vy, vz, electron_mass / M_CO2, rng);
 
         } else if (processes[collision].type == "IONIZATION") {
             // ionization — energy shared equally
-            double eps = 0.5 * electron_mass * (vx*vx + vy*vy);
+            double eps = 0.5 * electron_mass * (vx*vx + vy*vy + vz*vz);
             double threshold_J = processes[collision].threshold * elementary_charge;
             double eps_after = (eps - threshold_J) / 2.0;
             if (eps_after < 0) eps_after = 0;
@@ -483,7 +545,7 @@ int main() {
 
         } else {
             // excitation — inelastic with threshold energy loss
-            collision_inelastic(vx, vy, processes[collision].threshold, rng);
+            collision_inelastic(vx, vy, vz, processes[collision].threshold, rng);
         }
     // Temporary debug — print every 100 steps
         // if (step % 10000 == 0) {
@@ -524,7 +586,7 @@ int main() {
     std::cout << "EEDF written to eedf.txt\n";
 
     // Swarm parameters output
-    double vd       = sum_vx / N_Steps;
+    double vd       = sum_vz / N_Steps;
     double mean_eps = sum_eps / N_Steps;
     double alpha_N  = (vd > 0) ? n_ion / (total_time * vd * N_GAS) : 0.0;
 
