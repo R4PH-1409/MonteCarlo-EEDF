@@ -19,8 +19,6 @@ constexpr double P    = 133.0;      // pressure (Pa) = 1 Torr
 constexpr double T    = 300.0;      // gas temperature (K)
 const double N_GAS    = P / (KB * T); // number density (m^-3)
 
-int N_Steps = 1000000; // 1 milhão de steps
-
 double eps; //energy in eV
 
 // Structure to store a single collision process
@@ -392,7 +390,7 @@ int main(int argc, char* argv[]) {
     std::cout << "E/N:      " << EN         << " Td\n";
 
     // Initial conditions
-    int N_Steps  = 1e9;
+    int N_Collisions  = 1e7;
     double vx    = 0.0, vy = 0.0, vz = 0.0;
     double E_Field = EN * N_GAS * 1e-21;
     double az    = -(elementary_charge / electron_mass) * E_Field;
@@ -475,7 +473,7 @@ int main(int argc, char* argv[]) {
     int n_ion = 0;
 
     // Simulation loop
-    for (int step = 0; step < N_Steps; step++) {
+    for (int step = 0; step < N_Collisions; step++) {
         // 1. Sample free flight time
         double r;
         do {
